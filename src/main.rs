@@ -7,7 +7,7 @@
 ///   feature_id  sample1  sample2  sample3  ...
 ///
 /// Design file format (space- or tab-separated):
-///   sample_name  condition  [covariate_value]
+///   sample_name  condition  [covariate_category]
 ///   (third column required when --test ancova)
 ///
 /// Threading model: reader → bounded channel → worker pool → ordered writer.
@@ -36,8 +36,9 @@ enum TestType {
     Ttest,
     /// Wilcoxon rank-sum test (Mann-Whitney U) on log2-transformed counts
     Wilcoxon,
-    /// ANCOVA: remove linear covariate effect before testing group difference.
-    /// Requires a numeric third column in the design file.
+    /// ANCOVA: remove the effect of a categorical covariate (e.g. batch or project)
+    /// before testing group difference. Requires a third column in the design file;
+    /// its values are always treated as category labels, even when numeric.
     Ancova,
 }
 
@@ -313,22 +314,24 @@ fn erfc_cf(x: f64) -> f64 {
 
 // ─── Statistics: ANCOVA ───────────────────────────────────────────────────────
 //
-// Model: y_i = β0 + β1·group_i + β2·covariate_i + ε_i
+// Model: y_i = β0 + β1·group_i + Σ_k γ_k·[category_i = k] + ε_i
 //
 // group_i = 0 for cond1, 1 for cond2.
 // y_i     = log2(count_i + pseudo).
+// The covariate is categorical: each category other than the baseline (code 0)
+// gets its own offset γ_k.
 //
-// We solve the 3×3 normal equations (XᵀX)β = Xᵀy using Gaussian elimination
-// with partial pivoting, then compute the standard error of β1 and the
-// two-tailed p-value from the t-distribution with df = N−3.
+// We solve the normal equations (XᵀX)β = Xᵀy using Gaussian elimination with
+// partial pivoting, then compute the standard error of β1 and the two-tailed
+// p-value from the t-distribution with df = N − (number of categories + 1).
 //
 // Returns (t_stat, p_value, df) for the group coefficient β1.
-// Returns None if N < 4 (need at least 4 samples for 3 parameters + 1 df).
+// Returns None if there are too few samples or the model cannot be solved.
 
 /// # Arguments
 /// - `y`: log2-transformed counts
 /// - `grp`: group indicator (0.0 or 1.0)
-/// - `cov`: covariate (e.g., `project_id` as numeric)
+/// - `cov`: category codes 0, 1, 2, ... with no gaps (see `encode_categories`)
 fn ancova(
     y:   &[f64],
     grp: &[f64],
@@ -480,6 +483,20 @@ fn ancova(
     Some((t, pval, df))
 }
 
+/// Number category labels 0, 1, 2, ... in order of first appearance.
+/// Returns the code of each input label and the distinct labels in code order.
+fn encode_categories(labels: &[&str]) -> (Vec<f64>, Vec<String>) {
+    let mut levels: Vec<String> = Vec::new();
+    let codes = labels.iter().map(|&label| {
+        let code = levels.iter().position(|l| l == label).unwrap_or_else(|| {
+            levels.push(label.to_string());
+            levels.len() - 1
+        });
+        code as f64
+    }).collect();
+    (codes, levels)
+}
+
 // ─── Benjamini-Hochberg correction ────────────────────────────────────────────
 
 fn benjamini_hochberg(
@@ -530,18 +547,14 @@ fn split_design_line(s: &str) -> Vec<&str> {
 
 struct Design {
     sample_to_cond:      HashMap<String, String>,
-    /// Covariate value per sample (None if not present in design file)
-    sample_to_covariate: HashMap<String, f64>,
+    /// Covariate category label per sample (absent if not in the design file)
+    sample_to_covariate: HashMap<String, String>,
     samples_ordered:     Vec<String>,
     cond1: String,
     cond2: String,
 }
 
 fn parse_design(path: &PathBuf) -> io::Result<Design> {
-    // ── First pass: collect raw lines and detect covariate encoding ──────
-    // If ALL non-empty covariate values parse as f64 we use them directly.
-    // Otherwise we treat them as categorical labels and assign integer codes
-    // in order of first appearance (0, 1, 2, ...).
     let file = File::open(path)?;
     let reader = BufReader::new(file);
     let raw_lines: Vec<String> = reader.lines()
@@ -550,36 +563,8 @@ fn parse_design(path: &PathBuf) -> io::Result<Design> {
         .filter(|l| !l.is_empty())
         .collect();
 
-    // Collect all covariate strings to decide numeric vs categorical.
-    let cov_strings: Vec<String> = raw_lines.iter()
-        .filter_map(|line| {
-            let parts = split_design_line(line);
-            if parts.len() >= 3 { Some(parts[2].trim().to_string()) } else { None }
-        })
-        .collect();
-
-    let all_numeric = cov_strings.iter().all(|s| s.parse::<f64>().is_ok());
-
-    // Build label-to-code map for categorical encoding (preserves first-seen order).
-    let mut label_to_code: std::collections::BTreeMap<String, f64> =
-        std::collections::BTreeMap::new();
-    if !all_numeric {
-        let mut code = 0.0_f64;
-        for s in &cov_strings {
-            if !label_to_code.contains_key(s) {
-                label_to_code.insert(s.clone(), code);
-                code += 1.0;
-            }
-        }
-        eprintln!("  Covariate column contains non-numeric values; encoding as integers:");
-        for (label, code) in &label_to_code {
-            eprintln!("    '{}' -> {}", label, code);
-        }
-    }
-
-    // ── Second pass: build the Design struct ──────────────────────────────
     let mut sample_to_cond:      HashMap<String, String> = HashMap::new();
-    let mut sample_to_covariate: HashMap<String, f64>    = HashMap::new();
+    let mut sample_to_covariate: HashMap<String, String> = HashMap::new();
     let mut samples_ordered:     Vec<String>             = Vec::new();
     let mut conditions:          Vec<String>             = Vec::new();
 
@@ -592,18 +577,9 @@ fn parse_design(path: &PathBuf) -> io::Result<Design> {
         let sample = parts[0].trim().to_string();
         let cond   = parts[1].trim().to_string();
 
-        // Optional third column: covariate (numeric or categorically encoded)
-        if parts.len() >= 3 {
-            let cov_str = parts[2].trim();
-            let value: f64 = if all_numeric {
-                cov_str.parse::<f64>().map_err(|_|
-                    io::Error::new(io::ErrorKind::InvalidData,
-                        format!("design line {}: cannot parse covariate '{}' as a number",
-                            lineno + 1, cov_str)))?
-            } else {
-                *label_to_code.get(cov_str).expect("label missing from encoding map")
-            };
-            sample_to_covariate.insert(sample.clone(), value);
+        // Optional third column: covariate category label
+        if let Some(label) = parts.get(2).map(|p| p.trim()).filter(|l| !l.is_empty()) {
+            sample_to_covariate.insert(sample.clone(), label.to_string());
         }
 
         if sample_to_cond.contains_key(&sample) {
@@ -755,9 +731,9 @@ struct WorkCtx {
     max_pvalue:   f64,
     test:         TestType,
     norm_factors: Vec<f64>,
-    /// Covariate values aligned to sample column order (same indexing as
+    /// Covariate category codes aligned to sample column order (same indexing as
     /// idx_cond1/idx_cond2).  Empty when test != Ancova.
-    /// covariates[i] is the covariate for the sample at column index i.
+    /// covariates[i] is the category code for the sample at column index i.
     covariates:     Vec<f64>,
     /// When true, store the original input line in HitData for raw output mode.
     keep_raw_line:  bool,
@@ -1105,7 +1081,7 @@ fn main() -> io::Result<()> {
             .collect();
         if !missing_cov.is_empty() {
             return Err(io::Error::new(io::ErrorKind::InvalidData,
-                format!("--test ancova requires a numeric third column in the design file, \
+                format!("--test ancova requires a third column (category) in the design file, \
                          but {} sample(s) are missing a covariate value: {:?}",
                         missing_cov.len(), missing_cov)));
         }
@@ -1248,11 +1224,32 @@ fn main() -> io::Result<()> {
     let n_sample_cols = idx_cond1.iter().chain(idx_cond2.iter())
         .copied().max().map(|m| m + 1).unwrap_or(0);
     let covariates: Vec<f64> = if matches!(args.test, TestType::Ancova) {
+        // Encode only the samples present in the counts file, so that a category
+        // used solely by absent samples does not make the model unsolvable.
+        let mut used: Vec<usize> = idx_cond1.iter().chain(idx_cond2.iter()).copied().collect();
+        used.sort_unstable();
+        let labels: Vec<&str> = used.iter()
+            .map(|i| design.sample_to_covariate[&col_idx_to_name[i]].as_str())
+            .collect();
+        let (codes, levels) = encode_categories(&labels);
+        eprintln!("  Covariate categories ({}): {:?}", levels.len(), levels);
+
+        // Parameters: intercept + group + (categories - 1)
+        if used.len() <= levels.len() + 1 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData,
+                format!("--test ancova: {} covariate categories is too many for {} samples. \
+                         The covariate must be a category such as batch or project, \
+                         not a continuous value.", levels.len(), used.len())));
+        }
         let mut v = vec![0.0_f64; n_sample_cols];
-        for (&idx, name) in &col_idx_to_name {
-            if let Some(&cov) = design.sample_to_covariate.get(name.as_str()) {
-                v[idx] = cov;
-            }
+        for (&idx, &code) in used.iter().zip(codes.iter()) { v[idx] = code; }
+
+        // The group effect can only be separated from the covariate if at least
+        // one category contains samples from both conditions.
+        if !idx_cond1.iter().any(|&i| idx_cond2.iter().any(|&j| v[i] == v[j])) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData,
+                "--test ancova: no covariate category contains samples from both \
+                 conditions, so the group effect cannot be separated from the covariate."));
         }
         v
     } else {
@@ -1554,27 +1551,32 @@ mod tests {
         assert!(benjamini_hochberg(&pvals, 0.05).is_empty());
     }
 
-    /// ANCOVA test: verify that a covariate explaining all variance gives p≈1,
-    /// and that a clear group difference survives covariate adjustment.
+    /// With one sample per group in each category, the ANCOVA group test is
+    /// equivalent to a paired t-test: |t| = 4.025 / (0.0957427 / 2) = 84.0796, df = 3.
     #[test] fn test_ancova_group_effect() {
-        // Groups clearly separated, covariate uncorrelated with group
-        let y   = [1.0, 1.1, 0.9, 1.0, 5.0, 5.1, 4.9, 5.0_f64];
+        let y   = [1.0, 1.1, 0.9, 1.0, 5.1, 5.0, 4.9, 5.1_f64];
         let grp = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0_f64];
-        let cov = [1.0, 2.0, 3.0, 4.0, 1.0, 2.0, 3.0, 4.0_f64]; // uncorrelated
-        let (_, p, df) = ancova(&y, &grp, &cov).unwrap();
+        let cov = [0.0, 1.0, 2.0, 3.0, 0.0, 1.0, 2.0, 3.0_f64];
+        let (t, p, df) = ancova(&y, &grp, &cov).unwrap();
+        assert!((t - 84.0796).abs() < 1e-3, "Expected t=84.0796, got {}", t);
         assert!(p < 0.001, "Expected small p for clear group effect, got {}", p);
-        assert!((df - 5.0).abs() < 1e-6, "Expected df=5, got {}", df);
+        assert!((df - 3.0).abs() < 1e-6, "Expected df=3, got {}", df);
     }
 
     #[test] fn test_ancova_no_group_effect() {
-        // No group effect after covariate adjustment
-        let cov = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0_f64];
-        // y is purely linear in cov, group adds nothing
-        // y is mostly linear in cov but with small noise; group adds nothing
-        let y = [3.0, 5.1, 6.9, 9.0, 11.1, 12.9, 15.0, 17.1_f64];
+        // Large, non-linear category offsets; the group adds nothing
+        let y   = [0.0, 9.0, 4.0, 7.0, 0.1, 8.9, 4.1, 6.9_f64];
         let grp = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0_f64];
+        let cov = [0.0, 1.0, 2.0, 3.0, 0.0, 1.0, 2.0, 3.0_f64];
         let (_, p, _) = ancova(&y, &grp, &cov).unwrap();
         assert!(p > 0.5, "Expected large p when group adds nothing, got {}", p);
+    }
+
+    #[test] fn test_encode_categories() {
+        // Numeric-looking labels are categories too, numbered from 0
+        let (codes, levels) = encode_categories(&["3", "1", "3", "batchA"]);
+        assert_eq!(codes, vec![0.0, 1.0, 0.0, 2.0]);
+        assert_eq!(levels, vec!["3", "1", "batchA"]);
     }
 
     #[test] fn test_ancova_insufficient() {
