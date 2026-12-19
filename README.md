@@ -59,7 +59,7 @@ kamscan [OPTIONS] --design <DESIGN>
           Possible values:
           - ttest:    Welch's two-sample t-test on log2-transformed counts (default)
           - wilcoxon: Wilcoxon rank-sum test (Mann-Whitney U) on log2-transformed counts
-          - ancova:   ANCOVA: remove linear covariate effect before testing group difference. Requires a numeric third column in the design file
+          - ancova:   ANCOVA: remove the effect of a categorical covariate (e.g. batch or project) before testing group difference. Requires a third column in the design file; its values are always treated as category labels, even when numeric
 
 -  --no-header <HEADER_FILE>
           Counts file has no header row; instead, read column names (one per line) from HEADER_FILE. The first name is the feature-ID column; remaining names are sample names matched against the design file in order
